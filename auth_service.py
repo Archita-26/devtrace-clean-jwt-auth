@@ -3,12 +3,23 @@ JWT Authentication & Role-Based Access Control (RBAC) Service.
 Handles user registration with PBKDF2 hashing, JWT signing, and permission gating.
 """
 
+import base64
 import hashlib
+import hmac
+import json
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional
-import jwt
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(data: str) -> bytes:
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
 
 
 class AuthService:
@@ -63,19 +74,34 @@ class AuthService:
         payload = {
             "sub": user["username"],
             "role": user["role"],
-            "iat": now,
-            "exp": now + timedelta(minutes=self.token_expiry_minutes),
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=self.token_expiry_minutes)).timestamp()),
         }
-        return jwt.encode(payload, self.secret_key, algorithm="HS256")
+        header_b64 = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+        payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        sig = hmac.new(self.secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        return f"{header_b64}.{payload_b64}.{_b64url_encode(sig)}"
 
     def authorize(self, token: str, required_role: Optional[str] = None) -> Dict[str, Any]:
         """Decodes token and verifies role permissions."""
         try:
-            claims = jwt.decode(token, self.secret_key, algorithms=["HS256"])
-        except jwt.ExpiredSignatureError:
-            raise PermissionError("Token has expired")
-        except jwt.InvalidTokenError:
+            parts = token.split(".")
+            if len(parts) != 3:
+                raise PermissionError("Invalid token")
+            header_b64, payload_b64, sig_b64 = parts
+            signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+            expected_sig = hmac.new(self.secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+            if not hmac.compare_digest(_b64url_decode(sig_b64), expected_sig):
+                raise PermissionError("Invalid token")
+            claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        except PermissionError:
+            raise
+        except Exception:
             raise PermissionError("Invalid token")
+
+        if int(datetime.now(timezone.utc).timestamp()) > int(claims.get("exp", 0)):
+            raise PermissionError("Token has expired")
 
         if required_role:
             user_role = claims.get("role")
